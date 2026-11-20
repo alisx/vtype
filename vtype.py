@@ -39,20 +39,21 @@ ASR_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
 ASR_MODEL = "qwen3-asr-flash-realtime"
 AUDIO_CHUNK = 3200  # 100ms of 16kHz/16bit/mono PCM
 FINISH_TIMEOUT = 30  # 松开后等服务端最终结果的最长时间
-VAD_SILENCE_MS = 1200  # 静音多久算一句话说完（太小会把自然停顿切成碎句，满屏句号）
+VAD_SILENCE_MS = 2500  # 静音多久算一句话说完（太小会把自然停顿切成碎句，满屏句号）
 
 
 # ---------------------------------------------------------------- 悬浮预览窗
 
 _atspi = {"tried": False, "ok": False, "Atspi": None}
 
-def focus_window_rect():
-    """AT-SPI 无障碍接口查询全局焦点窗口的屏幕坐标。
+def _focus_query():
+    """AT-SPI 无障碍接口同步查询全局焦点窗口的屏幕坐标。
 
     GNOME Wayland 下其他进程拿不到焦点窗口位置（Shell.Eval 被禁、
     X 层 _NET_ACTIVE_WINDOW 对原生 Wayland 窗口为空），AT-SPI 是唯一通道。
     依赖系统 python3-gi + gir1.2-atspi-2.0；venv 没装就借系统 dist-packages。
-    不可用时返回 None，调用方回退到鼠标指针定位。
+    注意：桌面上有应用挂起时这些同步 DBus 调用可能长时间阻塞，
+    只允许在 _focus_refresher 线程里调用，绝不能进 tk 事件循环。
     """
     if not _atspi["tried"]:
         _atspi["tried"] = True
@@ -92,6 +93,27 @@ def focus_window_rect():
     return None
 
 
+_focus_cache = {"rect": None, "t": 0.0}
+_focus_thread_started = False
+
+def _focus_refresher():
+    """焦点查询驻留线程：即使 AT-SPI 卡死，后果只是缓存过期后回退鼠标定位。"""
+    while True:
+        _focus_cache["rect"] = _focus_query()
+        _focus_cache["t"] = time.monotonic()
+        time.sleep(0.4)
+
+def focused_window_rect():
+    """读焦点窗口坐标缓存，永不阻塞；无障碍不可用或数据过期返回 None。"""
+    global _focus_thread_started
+    if not _focus_thread_started:
+        _focus_thread_started = True
+        threading.Thread(target=_focus_refresher, daemon=True).start()
+    if time.monotonic() - _focus_cache["t"] < 2.0:
+        return _focus_cache["rect"]
+    return None
+
+
 class Overlay:
     """预编辑悬浮窗：显示正在识别、尚未定稿的文字。
 
@@ -104,6 +126,8 @@ class Overlay:
         self._q = queue.Queue()
         self._owner = None
         self._lock = threading.Lock()
+        self._clip_target = 0   # 已请求的剪贴板更新序号
+        self._clip_applied = 0  # tk 事件循环已完成的序号（FIFO，逐一对应）
         threading.Thread(target=self._run, daemon=True).start()
 
     def show(self, text, owner=None):
@@ -119,10 +143,38 @@ class Overlay:
             self._owner = None
             self._q.put(("text", ""))
 
-    def set_clipboard(self, text):
-        """由本进程（常驻 X11 窗口）直接充当剪贴板属主。
-        不再使用 wl-copy：没有新进程、没有驻留进程、没有桥接幽灵窗口。"""
-        self._q.put(("clip", text))
+    def set_clipboard(self, text, primary=None):
+        """由本进程（常驻 X11 窗口）直接充当剪贴板属主（CLIPBOARD 与 PRIMARY）。
+        内容经 selection_handle 回调供出：应用来取数时会留下时间戳，
+        供 ClipboardPreserver 判断"内容已被目标应用取走"。
+        返回前等待 tk 事件循环真正完成这次更新（2s 超时兜底），
+        保证随后的粘贴键读到的就是这次的内容。"""
+        with self._lock:
+            self._clip_target += 1
+            seq = self._clip_target
+        self._q.put(("clip", (text, primary)))
+        if not getattr(self, "_alive", False):
+            return  # tk 不可用（无图形会话），不空等
+        deadline = time.time() + 2.0
+        while self._clip_applied < seq and time.time() < deadline:
+            time.sleep(0.02)
+
+    def served_at(self):
+        """最近一次有应用从剪贴板/PRIMARY 取走数据的 monotonic 时刻（0 = 从未）。"""
+        return getattr(self, "_served", {"t": 0.0})["t"]
+
+    def read_selection(self, primary=False):
+        """在 tk 线程里读 CLIPBOARD/PRIMARY 文本（经 XWayland 桥也能看到
+        Wayland 原生应用的复制内容）。不产生子进程，避免幽灵窗口。
+        空、非文本或失败返回 None。"""
+        if not getattr(self, "_alive", False):
+            return None
+        holder = {}
+        ev = threading.Event()
+        self._q.put(("getsel", (primary, holder, ev)))
+        if not ev.wait(2.0):
+            return None
+        return holder.get("text")
 
     def _run(self):
         try:
@@ -149,6 +201,7 @@ class Overlay:
             except tk.TclError:
                 # 图形会话还没就绪，2 秒后重试
                 time.sleep(2)
+        self._alive = True
         root.withdraw()
         win = tk.Toplevel(root)
         win.overrideredirect(True)
@@ -160,7 +213,8 @@ class Overlay:
         label.pack()
         win.withdraw()
         visible = [False]
-        clip_text = [""]
+        clip_text = [""]      # CLIPBOARD 提供的内容
+        primary_text = [""]   # PRIMARY 提供的内容（还原时两者可能不同）
         monitors = {"t": 0.0, "list": []}  # xrandr 输出缓存，5 秒有效
 
         def monitor_list():
@@ -188,7 +242,7 @@ class Overlay:
             if now - focused_monitor.t < 0.5 and focused_monitor.mon:
                 return focused_monitor.mon
             focused_monitor.t = now
-            rect = focus_window_rect()
+            rect = focused_window_rect()
             if rect:
                 cx, cy = rect[0] + rect[2] // 2, rect[1] + rect[3] // 2
             else:
@@ -207,37 +261,74 @@ class Overlay:
             x, y, mw, mh = focused_monitor()
             return x + (mw - w) // 2, y + mh - h - 90
 
+        served = {"t": 0.0}  # 最近一次有应用来取剪贴板数据的时刻（monotonic）
+        self._served = served
+
         def serve_primary(offset, maxchars):
             # 有终端把 shift+insert 映射到 PRIMARY，剪贴板两个选择区都要供
+            # 注册时不带 type 即默认 STRING，走系统编码(UTF-8)直通，中文正常
+            served["t"] = time.monotonic()
             o, m = int(offset), int(maxchars)
-            return clip_text[0][o:o + m]
+            return primary_text[0][o:o + m]
+
+        def make_serve(transform):
+            # 应用粘贴 = 向属主发取数请求 → 回调触发，以此感知"内容被取走了"
+            def serve(offset, maxchars):
+                served["t"] = time.monotonic()
+                o, m = int(offset), int(maxchars)
+                return transform(clip_text[0])[o:o + m]
+            return serve
+
+        # tk 的 selection 回调按目标类型编码：STRING/TEXT 走系统编码(UTF-8)直通；
+        # 其余类型被错误地按 Latin-1 逐字节截取（中文变 ???）——预先 Latin-1 回绕抵消
+        latin1_wrap = lambda s: s.encode("utf-8").decode("latin-1")
+        for t in ("UTF8_STRING", "text/plain;charset=utf-8", "text/plain"):
+            win.selection_handle(make_serve(latin1_wrap), selection="CLIPBOARD", type=t)
+        for t in ("STRING", "TEXT"):
+            win.selection_handle(make_serve(lambda s: s), selection="CLIPBOARD", type=t)
+        win.selection_handle(serve_primary, selection="PRIMARY")
 
         def poll():
             try:
                 while True:
-                    kind, text = self._q.get_nowait()
-                    if kind == "clip":
-                        clip_text[0] = text
-                        win.clipboard_clear()          # CLIPBOARD
-                        win.clipboard_append(text)
-                        win.selection_handle(serve_primary, selection="PRIMARY")
-                        win.selection_own(selection="PRIMARY")
-                    elif text:
-                        label.configure(text=text)
-                        win.update_idletasks()
-                        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
-                        win.geometry("+%d+%d" % place(w, h))
-                        if not visible[0]:
-                            win.deiconify()
-                            visible[0] = True
-                    elif visible[0]:
-                        win.withdraw()
-                        visible[0] = False
+                    kind, payload = self._q.get_nowait()
+                    try:
+                        if kind == "getsel":
+                            primary, holder, ev = payload
+                            try:
+                                holder["text"] = (win.selection_get(selection="PRIMARY")
+                                                  if primary else win.clipboard_get())
+                            except Exception:
+                                holder["text"] = None  # 空剪贴板或非文本
+                            ev.set()
+                        elif kind == "clip":
+                            cb, prim = payload
+                            clip_text[0] = cb
+                            primary_text[0] = cb if prim is None else prim
+                            win.selection_own(selection="CLIPBOARD")
+                            win.selection_own(selection="PRIMARY")
+                            self._clip_applied += 1
+                        elif payload:
+                            label.configure(text=payload)
+                            win.update_idletasks()
+                            w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+                            win.geometry("+%d+%d" % place(w, h))
+                            if not visible[0]:
+                                win.deiconify()
+                                visible[0] = True
+                        elif visible[0]:
+                            win.withdraw()
+                            visible[0] = False
+                    except Exception:
+                        pass  # 单个条目失败不拖垮 poll（剪贴板供给全靠它活着）
             except queue.Empty:
                 pass
             if visible[0]:
                 # 浮窗实时跟随焦点窗口所在显示器（取不到焦点时跟鼠标指针）
-                win.geometry("+%d+%d" % place(win.winfo_reqwidth(), win.winfo_reqheight()))
+                try:
+                    win.geometry("+%d+%d" % place(win.winfo_reqwidth(), win.winfo_reqheight()))
+                except Exception:
+                    pass
             root.after(60, poll)
 
         root.after(60, poll)
@@ -245,6 +336,119 @@ class Overlay:
 
 
 # ---------------------------------------------------------------- 文字注入
+
+class ClipboardPreserver:
+    """语音输入借用剪贴板做注入，但借完要还。
+
+    - 捕获：首次真正改写剪贴板前（第一次注入），用 wl-paste 读出当前内容存起来。
+      放在注入点而不是按键时刻，用户录音中途复制的新内容也能被保全。
+      非文本内容（图片等）按 wl-paste 提供的第一个类型原样保存字节。
+    - 还原：会话收尾、所有注入完成后写回。owner 令牌保证一串连续会话
+      只在最后一次会话结束时还原一次，不与后续注入打架。
+    - 文本经常驻 tk 窗口写回（CLIPBOARD 与 PRIMARY 可不同）；
+      二进制经一个驻留 wl-copy 进程写回（下次还原时替换，全进程最多一个）。
+    已知边界：富文本（text/html 等多类型）退化为纯文本——tk 的能力边界。
+    """
+
+    TEXT_TYPES = ("text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT")
+
+    def __init__(self, overlay, renderer):
+        self.overlay = overlay
+        self.renderer = renderer
+        self.saved_cb = None       # (mime, bytes) | ("", b"") 空剪贴板
+        self.saved_primary = None
+        self.hijacked = False      # 剪贴板当前被注入占用
+        self._wlcopy = None
+
+    @staticmethod
+    def _is_text(mime):
+        return mime.startswith("text/") or mime in ClipboardPreserver.TEXT_TYPES
+
+    def capture_before_hijack(self):
+        """首次注入前快照当前剪贴板（在 renderer worker 线程里串行调用）。
+        文本走 tk 直读（零子进程，避免幽灵窗口）；二进制才回退 wl-paste。"""
+        if self.hijacked:
+            return  # 链式会话：快照以链首次捕获为准（即用户最近的内容）
+        self.saved_cb = self._read_tk() or self._read() or ("", b"")
+        self.saved_primary = self._read_tk(primary=True) or self._read(primary=True)
+        self.hijacked = True
+        print(f"[剪贴板] 快照 {self.saved_cb[0] or '空'} ({len(self.saved_cb[1])}B)"
+              + (f" PRIMARY {self.saved_primary[0]}" if self.saved_primary else ""),
+              flush=True)
+
+    def _read_tk(self, primary=False):
+        """经常驻 tk 窗口读选择区文本，返回 (mime, bytes)；失败返回 None。"""
+        text = self.overlay.read_selection(primary=primary)
+        if text is None:
+            return None
+        return ("text/plain;charset=utf-8", text.encode("utf-8"))
+
+    RESTORE_TIMEOUT = 2.5  # 等目标应用取走数据的兜底上限（正常几百毫秒内就会被取走）
+
+    def restore(self, owner=None):
+        """会话结束：剪贴板被占用过才还原；已有更新会话时让它兜底。"""
+        if owner is not None and owner is not self.renderer.owner:
+            return
+        # 必须先等渲染队列排空：兜底提交的快照在 worker 线程里做，
+        # 抢在它之前检查 hijacked 会误判"没借用过"，导致还原永远不发生
+        self.renderer.wait_idle()
+        if not self.hijacked or self.saved_cb is None:
+            return
+        # 事件驱动：等目标应用真正把最后一段文字取走（X 选择区取数回调），
+        # 而不是固定宽限——取数快就立即还原，慢就等到超时兜底
+        t0 = self.renderer.last_paste_at
+        deadline = time.time() + self.RESTORE_TIMEOUT
+        while time.time() < deadline:
+            if owner is not None and owner is not self.renderer.owner:
+                return  # 新会话接管，由它结束时统一还原
+            if self.overlay.served_at() > t0:
+                break  # 内容已被取走，可以安全还原
+            time.sleep(0.05)
+        print(f"[剪贴板] 还原 {self.saved_cb[0] or '空'} ({len(self.saved_cb[1])}B)", flush=True)
+        self._write(self.saved_cb, self.saved_primary)
+        self.hijacked = False
+
+    def _read(self, primary=False):
+        """读 Wayland 剪贴板/PRIMARY，返回 (mime, bytes)；空或失败返回 None。"""
+        base = ["wl-paste"] + (["-p"] if primary else [])
+        try:
+            out = subprocess.run(base + ["-l"], capture_output=True,
+                                 timeout=3).stdout.decode("utf-8", "replace")
+            types = out.split()
+            if not types:
+                return None
+            mime = next((t for t in self.TEXT_TYPES if t in types), None)
+            if mime is None:
+                mime = next((t for t in types if t.startswith("text/")), types[0])
+            data = subprocess.run(base + ["-n", "-t", mime],
+                                  capture_output=True, timeout=3).stdout
+            return (mime, data)
+        except Exception:
+            return None
+
+    def _write(self, saved_cb, saved_primary):
+        mime, data = saved_cb
+        ptext = None
+        if saved_primary and self._is_text(saved_primary[0]):
+            ptext = saved_primary[1].decode("utf-8", "replace")
+        if self._is_text(mime):
+            self.overlay.set_clipboard(data.decode("utf-8", "replace"), primary=ptext)
+        else:
+            # 二进制内容 tk 供不出来，借一个驻留 wl-copy（全进程最多一个）
+            try:
+                if self._wlcopy and self._wlcopy.poll() is None:
+                    self._wlcopy.terminate()
+                self._wlcopy = subprocess.Popen(["wl-copy", "-t", mime],
+                                                stdin=subprocess.PIPE)
+                self._wlcopy.stdin.write(data)
+                self._wlcopy.stdin.close()
+                time.sleep(0.3)
+                if self._wlcopy.poll() is not None:
+                    print(f"[剪贴板] 警告：wl-copy 立即退出(code={self._wlcopy.returncode})，"
+                          f"二进制还原失败", file=sys.stderr, flush=True)
+            except Exception as e:
+                print(f"[剪贴板] 二进制还原失败: {e}", file=sys.stderr, flush=True)
+
 
 class Renderer:
     """把已定稿的文本追加注入焦点输入框（唯一可行通道：剪贴板 + 模拟粘贴键）。
@@ -265,6 +469,8 @@ class Renderer:
         self.owner = None
         self.paste_key = paste_key
         self.dry_run = dry_run
+        self.preserver = None  # main() 创建后接进来，避免构造循环依赖
+        self.last_paste_at = 0.0  # 最近一次发出粘贴键的时刻
         self._cv = threading.Condition()
         self._pending = []  # [(owner, text)] 提交是追加语义，用队列
         self._dotool_proc = None
@@ -319,10 +525,12 @@ class Renderer:
                 print(f"\n[警告] 注入失败: {e}", file=sys.stderr)
 
     def _paste(self, text):
-        self.overlay.set_clipboard(text)  # 由常驻 tkinter 窗口充当剪贴板属主
-        time.sleep(0.15)  # 等 tk 事件循环处理剪贴板更新
+        if self.preserver:
+            self.preserver.capture_before_hijack()  # 首次注入前快照用户剪贴板
+        self.overlay.set_clipboard(text)  # 由常驻 tkinter 窗口充当剪贴板属主，内部等更新生效
         self._dotool(f"key {self.paste_key}")
-        time.sleep(self.PASTE_SETTLE - 0.15)  # 给应用留足异步取数时间
+        self.last_paste_at = time.monotonic()  # 还原等"应用取走数据"以此为起点
+        time.sleep(self.PASTE_SETTLE)  # 给应用留足异步取数时间
 
     def _dotool(self, command):
         for _ in range(2):  # 进程挂了重试一次
@@ -393,12 +601,14 @@ class _Callback(OmniRealtimeCallback):
         elif t == "conversation.item.input_audio_transcription.text":
             # 中间结果：只更新内存和预览窗，不上屏
             self.s.current = resp.get("text", "") + resp.get("stash", "")
-            self.s.overlay.show(self.s.current or "● 正在听…", owner=self.s)
+            if not self.s.released.is_set():
+                self.s.overlay.show(self.s.current or "● 正在听…", owner=self.s)
         elif t == "conversation.item.input_audio_transcription.completed":
             # 定稿：一次性提交到输入框；会话还在继续，预览窗回到"正在听"
             self.s.current = ""
             self.s.commit_transcript(resp.get("transcript", ""))
-            self.s.status("● 正在听…")
+            if not self.s.released.is_set():
+                self.s.status("● 正在听…")
         elif t == "session.finished":
             self.s.finished.set()
         elif t == "error":
@@ -413,9 +623,10 @@ class AsrSession:
     等服务端最终结果（可能数秒）不会卡住热键响应。
     """
 
-    def __init__(self, renderer, overlay, language, debug=False):
+    def __init__(self, renderer, overlay, language, debug=False, preserver=None):
         self.renderer = renderer
         self.overlay = overlay
+        self.preserver = preserver
         self.language = language
         self.debug = debug
         self.finals = ""     # 服务端定稿的全文
@@ -495,6 +706,8 @@ class AsrSession:
             if missing:
                 self.renderer.commit(missing, owner=self)
             self.overlay.hide(owner=self)
+            if self.preserver:
+                self.preserver.restore(owner=self)  # 注入借用了剪贴板，还原用户内容
             self.done.set()
 
     def _end_async_safe(self):
@@ -578,7 +791,7 @@ def find_key_devices(key_codes):
     return devices
 
 
-def hotkey_loop(key_codes, renderer, overlay, language, debug=False):
+def hotkey_loop(key_codes, renderer, overlay, language, debug=False, preserver=None):
     devices = find_key_devices(key_codes)
     if not devices:
         sys.exit("找不到能按下该热键的输入设备（确认在 input 组且已重新登录）")
@@ -612,11 +825,19 @@ def hotkey_loop(key_codes, renderer, overlay, language, debug=False):
                 if event.type != evdev.ecodes.EV_KEY or event.code not in key_codes:
                     continue
                 if event.value == 1:  # 按下
+                    # 会话可能已自行结束（断网超时等）：点按状态一并清掉，
+                    # 否则这次按下会被误判成"再按一次结束"，白按一下
+                    if recording is not None and recording.done.is_set():
+                        last = recording
+                        recording = None
+                        tapped = False
+                        pressed_at = None
                     if recording is None:
                         if last is not None and not last.done.is_set():
                             last.abort()
                         print("● 录音中...", flush=True)
-                        recording = AsrSession(renderer, overlay, language, debug=debug)
+                        recording = AsrSession(renderer, overlay, language, debug=debug,
+                                               preserver=preserver)
                         threading.Thread(target=recording.run, daemon=True).start()
                         pressed_at = time.monotonic()
                         tapped = False
@@ -671,9 +892,12 @@ def main():
 
     overlay = Overlay()
     renderer = Renderer(overlay, paste_key=args.paste_key, dry_run=args.dry_run)
+    preserver = ClipboardPreserver(overlay, renderer)
+    renderer.preserver = preserver
 
     if args.test_injection:
         test_injection(renderer, overlay)
+        preserver.restore()  # 测试借用过剪贴板，同样归还
         return
 
     if args.debug:
@@ -697,7 +921,8 @@ def main():
 
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
     print(f"就绪：按住 {'/'.join(key_names)} 说话，松开出字；短按一下则再按一次结束（Ctrl+C 退出）", flush=True)
-    hotkey_loop(key_codes, renderer, overlay, args.language, debug=args.debug)
+    hotkey_loop(key_codes, renderer, overlay, args.language, debug=args.debug,
+                preserver=preserver)
 
 
 if __name__ == "__main__":
