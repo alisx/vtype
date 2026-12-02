@@ -349,9 +349,13 @@ class ClipboardPreserver:
       非文本内容（图片等）按 wl-paste 提供的第一个类型原样保存字节。
     - 还原：会话收尾、所有注入完成后写回。owner 令牌保证一串连续会话
       只在最后一次会话结束时还原一次，不与后续注入打架。
-    - 文本经常驻 tk 窗口写回（CLIPBOARD 与 PRIMARY 可不同）；
-      二进制经一个驻留 wl-copy 进程写回（下次还原时替换，全进程最多一个）。
-    已知边界：富文本（text/html 等多类型）退化为纯文本——tk 的能力边界。
+    - 还原一律经驻留 wl-copy（原生 Wayland 属主）写回 CLIPBOARD 与 PRIMARY：
+      Wayland 原生应用（Chrome 等）经 XWayland 桥从 X11 属主取数时，
+      桥与应用的类型协商会把 UTF-8 字节按 CP1252 误解码，乱码逐轮叠加；
+      原生属主与"用户自己在原生应用里复制"完全同构，无桥接歧义，
+      X11 侧由 mutter 桥自动代 wl-copy 认领，两个世界内容一致。
+      驻留 wl-copy 退出则剪贴板失效，故每次还原时替换（全进程每槽最多一个）。
+    已知边界：富文本（text/html 等多类型）退化为纯文本。
     """
 
     TEXT_TYPES = ("text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT")
@@ -362,7 +366,6 @@ class ClipboardPreserver:
         self.saved_cb = None       # (mime, bytes) | ("", b"") 空剪贴板
         self.saved_primary = None
         self.hijacked = False      # 剪贴板当前被注入占用
-        self._wlcopy = None
 
     @staticmethod
     def _is_text(mime):
@@ -432,28 +435,32 @@ class ClipboardPreserver:
 
     def _write(self, saved_cb, saved_primary):
         mime, data = saved_cb
-        ptext = None
-        if saved_primary and self._is_text(saved_primary[0]):
-            ptext = saved_primary[1].decode("utf-8", "replace")
-        if not mime or self._is_text(mime):
-            # mime 为空 = 快照时剪贴板本来就是空的，写入空文本即可，
-            # 不能走二进制分支（wl-copy -t "" 会立即退出报错）
-            self.overlay.set_clipboard(data.decode("utf-8", "replace"), primary=ptext)
-        else:
-            # 二进制内容 tk 供不出来，借一个驻留 wl-copy（全进程最多一个）
-            try:
-                if self._wlcopy and self._wlcopy.poll() is None:
-                    self._wlcopy.terminate()
-                self._wlcopy = subprocess.Popen(["wl-copy", "-t", mime],
-                                                stdin=subprocess.PIPE)
-                self._wlcopy.stdin.write(data)
-                self._wlcopy.stdin.close()
-                time.sleep(0.3)
-                if self._wlcopy.poll() is not None:
-                    print(f"[剪贴板] 警告：wl-copy 立即退出(code={self._wlcopy.returncode})，"
-                          f"二进制还原失败", file=sys.stderr, flush=True)
-            except Exception as e:
-                print(f"[剪贴板] 二进制还原失败: {e}", file=sys.stderr, flush=True)
+        self._wlcopy_run("cb", self._wlcopy_args(mime, data, primary=False), data)
+        # PRIMARY 也被注入占用过，必须一并还原/清空
+        pmime, pdata = saved_primary or ("", b"")
+        self._wlcopy_run("primary", self._wlcopy_args(pmime, pdata, primary=True), pdata)
+
+    def _wlcopy_args(self, mime, data, primary):
+        args = ["wl-copy"] + (["-p"] if primary else [])
+        if not data:
+            return args + ["--clear"]  # 快照时就是空的，还原为真空剪贴板
+        if mime and not self._is_text(mime):
+            args += ["-t", mime]  # 二进制按原类型供出；文本不带 -t，wl-copy 自动提供全套文本类型
+        return args
+
+    def _wlcopy_run(self, slot, args, data):
+        # wl-copy 设置成功后会 daemonize（父进程立即退出 code=0，子进程驻留供出，
+        # 被下一次复制/还原替换时自动退出，不累积）——成败只能读回验证
+        try:
+            subprocess.run(args, input=data, timeout=5)
+            time.sleep(0.2)
+            back = subprocess.run(["wl-paste", "-n"] + (["-p"] if slot == "primary" else []),
+                                  capture_output=True, timeout=5).stdout
+            if back != data:
+                print(f"[剪贴板] 警告：{slot} 还原读回不符 ({len(back)}B ≠ {len(data)}B)",
+                      file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[剪贴板] 还原失败({slot}): {e}", file=sys.stderr, flush=True)
 
 
 class Renderer:
