@@ -275,19 +275,21 @@ class Overlay:
             # 有终端把 shift+insert 映射到 PRIMARY，剪贴板两个选择区都要供
             served["t"] = time.monotonic()
             o, m = int(offset), int(maxchars)
+            print(f"[剪贴板] 取数 PRIMARY len={len(primary_text[0])}", flush=True)
             return latin1_wrap(primary_text[0])[o:o + m]
 
-        def make_serve(transform):
+        def make_serve(tag, transform):
             # 应用粘贴 = 向属主发取数请求 → 回调触发，以此感知"内容被取走了"
             def serve(offset, maxchars):
                 served["t"] = time.monotonic()
                 o, m = int(offset), int(maxchars)
+                print(f"[剪贴板] 取数 {tag} len={len(clip_text[0])}", flush=True)
                 return transform(clip_text[0])[o:o + m]
             return serve
 
         for t in ("UTF8_STRING", "text/plain;charset=utf-8", "text/plain",
                   "STRING", "TEXT"):
-            win.selection_handle(make_serve(latin1_wrap), selection="CLIPBOARD", type=t)
+            win.selection_handle(make_serve(t, latin1_wrap), selection="CLIPBOARD", type=t)
         win.selection_handle(serve_primary, selection="PRIMARY")
 
         def poll():
@@ -433,7 +435,9 @@ class ClipboardPreserver:
         ptext = None
         if saved_primary and self._is_text(saved_primary[0]):
             ptext = saved_primary[1].decode("utf-8", "replace")
-        if self._is_text(mime):
+        if not mime or self._is_text(mime):
+            # mime 为空 = 快照时剪贴板本来就是空的，写入空文本即可，
+            # 不能走二进制分支（wl-copy -t "" 会立即退出报错）
             self.overlay.set_clipboard(data.decode("utf-8", "replace"), primary=ptext)
         else:
             # 二进制内容 tk 供不出来，借一个驻留 wl-copy（全进程最多一个）
