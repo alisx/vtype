@@ -39,7 +39,8 @@ ASR_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
 ASR_MODEL = "qwen3-asr-flash-realtime"
 AUDIO_CHUNK = 3200  # 100ms of 16kHz/16bit/mono PCM
 FINISH_TIMEOUT = 30  # 松开后等服务端最终结果的最长时间
-VAD_SILENCE_MS = 2500  # 静音多久算一句话说完（太小会把自然停顿切成碎句，满屏句号）
+VAD_SILENCE_MS = 4000  # 静音多久算一句话说完。说话中间"想一想"的停顿常超 2-3 秒，
+                       # 阈值太小会把一句话从中间切成两段、各自带上句号，读不通
 
 
 # ---------------------------------------------------------------- 悬浮预览窗
@@ -264,12 +265,17 @@ class Overlay:
         served = {"t": 0.0}  # 最近一次有应用来取剪贴板数据的时刻（monotonic）
         self._served = served
 
+        # tk 的 selection 回调对【所有】目标类型都按 Latin-1 逐字符截取
+        # （实测：STRING/TEXT 在 LANG=zh_CN.UTF-8 下也一样，中文直接变 ?）。
+        # 预先 Latin-1 回绕：UTF-8 字节一一映射为 Latin-1 字符，tk 截取后还原成
+        # 正确的 UTF-8 字节流；1 字符 = 1 字节，offset 切片也同时保持字节语义。
+        latin1_wrap = lambda s: s.encode("utf-8").decode("latin-1")
+
         def serve_primary(offset, maxchars):
             # 有终端把 shift+insert 映射到 PRIMARY，剪贴板两个选择区都要供
-            # 注册时不带 type 即默认 STRING，走系统编码(UTF-8)直通，中文正常
             served["t"] = time.monotonic()
             o, m = int(offset), int(maxchars)
-            return primary_text[0][o:o + m]
+            return latin1_wrap(primary_text[0])[o:o + m]
 
         def make_serve(transform):
             # 应用粘贴 = 向属主发取数请求 → 回调触发，以此感知"内容被取走了"
@@ -279,13 +285,9 @@ class Overlay:
                 return transform(clip_text[0])[o:o + m]
             return serve
 
-        # tk 的 selection 回调按目标类型编码：STRING/TEXT 走系统编码(UTF-8)直通；
-        # 其余类型被错误地按 Latin-1 逐字节截取（中文变 ???）——预先 Latin-1 回绕抵消
-        latin1_wrap = lambda s: s.encode("utf-8").decode("latin-1")
-        for t in ("UTF8_STRING", "text/plain;charset=utf-8", "text/plain"):
+        for t in ("UTF8_STRING", "text/plain;charset=utf-8", "text/plain",
+                  "STRING", "TEXT"):
             win.selection_handle(make_serve(latin1_wrap), selection="CLIPBOARD", type=t)
-        for t in ("STRING", "TEXT"):
-            win.selection_handle(make_serve(lambda s: s), selection="CLIPBOARD", type=t)
         win.selection_handle(serve_primary, selection="PRIMARY")
 
         def poll():
