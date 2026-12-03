@@ -271,26 +271,24 @@ class Overlay:
         # 正确的 UTF-8 字节流；1 字符 = 1 字节，offset 切片也同时保持字节语义。
         latin1_wrap = lambda s: s.encode("utf-8").decode("latin-1")
 
-        def serve_primary(offset, maxchars):
-            # 有终端把 shift+insert 映射到 PRIMARY，剪贴板两个选择区都要供
-            served["t"] = time.monotonic()
-            o, m = int(offset), int(maxchars)
-            print(f"[剪贴板] 取数 PRIMARY len={len(primary_text[0])}", flush=True)
-            return latin1_wrap(primary_text[0])[o:o + m]
-
-        def make_serve(tag, transform):
+        def make_serve(tag, source):
             # 应用粘贴 = 向属主发取数请求 → 回调触发，以此感知"内容被取走了"
             def serve(offset, maxchars):
                 served["t"] = time.monotonic()
                 o, m = int(offset), int(maxchars)
-                print(f"[剪贴板] 取数 {tag} len={len(clip_text[0])}", flush=True)
-                return transform(clip_text[0])[o:o + m]
+                print(f"[剪贴板] 取数 {tag} len={len(source())}", flush=True)
+                return latin1_wrap(source())[o:o + m]
             return serve
 
+        # VTE 系终端（GNOME Terminal/Terminator）的 Shift+Insert 粘贴的是
+        # PRIMARY；只按默认 STRING 供出会被按 ICCCM 当 Latin-1 解码（中文必乱码），
+        # 所以 CLIPBOARD 与 PRIMARY 都注册全套类型，让请求方协商到 UTF8_STRING。
         for t in ("UTF8_STRING", "text/plain;charset=utf-8", "text/plain",
                   "STRING", "TEXT"):
-            win.selection_handle(make_serve(t, latin1_wrap), selection="CLIPBOARD", type=t)
-        win.selection_handle(serve_primary, selection="PRIMARY")
+            win.selection_handle(make_serve(t, lambda: clip_text[0]),
+                                 selection="CLIPBOARD", type=t)
+            win.selection_handle(make_serve(f"PRIMARY/{t}", lambda: primary_text[0]),
+                                 selection="PRIMARY", type=t)
 
         def poll():
             try:

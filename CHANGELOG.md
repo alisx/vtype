@@ -1,7 +1,24 @@
 # 修复日志 / Changelog
 
-本项目从 2026-10-21 到 2026-12-02 的完整迭代记录。
+本项目从 2026-10-21 到 2026-12-03 的完整迭代记录。
 按时间倒序，最新的在最上面。
+
+## 2026-12-03 · 终端注入乱码：PRIMARY 也要注册全套类型
+
+### 修复：VTE 系终端（GNOME Terminal / Terminator）注入中文变 CP1252 乱码
+
+- 现象：语音注入浏览器、记事本都正常，唯独终端里是 `æ¡¥` 式乱码。
+- 根因：VTE 把 Shift+Insert 绑定为粘贴 **PRIMARY**（xterm 传统），
+  而 PRIMARY 此前只按默认 STRING 类型供出——STRING 按 ICCCM 规范即
+  Latin-1，中文在 Latin-1 里不存在，终端按规范解码，字节再对也必乱。
+  日志取证：终端粘贴时取数记录为 PRIMARY（其余应用全是 UTF8_STRING）。
+- 排查工具备忘：Wayland 下无聚焦窗口的客户端读不到剪贴板（合成器只给
+  聚焦客户端供数），复现真实应用解码必须拉起聚焦 GTK 窗口
+  （GDK_BACKEND=wayland + show_all 后 request_text）。
+- 修复：CLIPBOARD 与 PRIMARY 注册同一套类型
+  （UTF8_STRING / text/plain;charset=utf-8 / text/plain / STRING / TEXT），
+  请求方协商到 Unicode 目标后按 UTF-8 正确解码。
+  聚焦 GTK 窗口实测：PRIMARY 取数协商落到 UTF8_STRING，中文完整正确。
 
 ## 2026-12-02（下午）· 还原乱码的真正根治：还原改走原生 Wayland 属主
 
