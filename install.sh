@@ -35,12 +35,16 @@ echo "==> 安装 Python 依赖"
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
+echo "==> 准备本地 tinyASR 离线识别组件（模型与运行库）"
+if ! bash tinyasr_lab/setup_local.sh; then
+    echo "!! 本地组件下载未完成，可稍后重跑: bash tinyasr_lab/setup_local.sh"
+fi
+
 echo
-echo "安装完成。接下来："
-echo "  1. 去阿里云百炼开通服务拿 API Key（sk- 开头）"
-echo "  2. export DASHSCOPE_API_KEY=\"sk-你的Key\""
-echo "  3. .venv/bin/python vtype.py --test-injection   # 验证注入"
-echo "  4. .venv/bin/python vtype.py                    # 按住 ScrollLock 说话"
+echo "安装完成（默认使用纯本地 tinyASR，无需 API Key）。接下来："
+echo "  1. .venv/bin/python vtype.py --test-injection   # 验证注入"
+echo "  2. .venv/bin/python vtype.py                    # 按住 ScrollLock 本地离线说话"
+echo "  可选（云端千问）：export DASHSCOPE_API_KEY=sk-你的Key 后加 --engine qwen 或 --engine auto"
 if [ "$NEED_RELOGIN" = "1" ]; then
     echo
     echo "!! 你刚被加入 input 组，需要先【注销重新登录】再运行，否则热键不生效"

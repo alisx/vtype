@@ -4,3 +4,5 @@ __pycache__/
 idea.md
 *.wav
 开发历程.md
+tinyasr_lab/models/
+tinyasr_lab/libtinyasr.so

@@ -3,6 +3,46 @@
 本项目从 2026-10-21 到 2026-12-03 的完整迭代记录。
 按时间倒序，最新的在最上面。
 
+## 2026-12-31 · 本地离线 tinyASR 引擎（默认）、断网自动切换与 X11 会话修复
+
+首个带版本标签的 Release（`v1.0.0`）。
+
+### 本地 tinyASR 引擎（默认 `--engine tinyasr`）
+
+- 集成上游 tinyASR（INT4 纯 CPU、普通话与英文共享词表可中英混说，模型压缩包约 35MB），
+  默认纯本地离线识别，不需要 `DASHSCOPE_API_KEY`、语音不出本机。
+- 本地识别跑在独立常驻子进程 `tinyasr_lab/local_worker.py`（二进制帧 + 会话 `sid` 隔离），
+  隔离上游 `panic="abort"` 风险；模型只加载一次，启动后台预热；子进程崩溃后下次按键自动拉起。
+- 同时支持 `--engine auto`（千问优先；连接失败/报错/超时默认 4s/松手未就绪自动切本地，
+  云端连接期间缓存的音频从头补送不丢字，切换后屏蔽迟到云端回调）和 `--engine qwen`（纯云端）。
+- 安装脚本 `tinyasr_lab/setup_local.sh` 自动拉取模型（HF 官方源失败自动换 hf-mirror）和
+  Release 预编译 `libtinyasr.so`（失败回退 Rust 固定版本源码离线编译）。
+
+### 本地中文热词修复（tinyasr_lab/src_patches/）
+
+- 补 C 导出 `tinyasr_session_set_context_phrases` / `tinyasr_file_set_context_phrases`，
+  绕过上游自动提词 `<3` 字符过滤；修复 `encode_word` 给汉字硬加 `▁` 导致中文热词序列无效的问题。
+- `--hotwords` / `--hotword-score`（默认 1.5）作用于本地引擎；实测“获刑”可纠正同音误识，
+  但“千问→千万”这类声学极近短词提升有限（已知边界）。
+
+### X11 会话适配与悬浮窗稳定性（修复实测 Bug）
+
+- 现象取证：一次按热键后出现“死机需注销”，journal 证实为 GNOME Shell 46（X11 会话）在按键瞬间
+  `G_IS_OBJECT` 断言后 SIGSEGV，会话注销退回 GDM（非内核重启、Xorg 正常退出，日志 `(0)`；
+  本机 12-24、12-27 在接入本地引擎前也有过 Shell SIGSEGV 记录）。`11:02` 重登后同代码连续
+  正常使用未再复现。同时查出当前环境为 X11 会话引发的三个真实 Bug 并修复：
+- **剪贴板还原在 X11 下失败**：原还原路径只走 Wayland `wl-copy`，在 X11 报
+  `Failed to connect to a Wayland server`，导致原剪贴板文本丢失（`还原读回不符 0B ≠ 90B`）。
+  现按会话类型分流：X11 下用常驻 tk 属主恢复 CLIPBOARD/PRIMARY 文本（二进制用 xclip），空快照清选择区。
+  同时修复 `read_selection` 对自家 Latin-1 回绕属主与外部 UTF8_STRING 属主的兼容解码。
+- **DISPLAY 过期与 tk 重连**：会话重启期间自启的服务抓到登录界面 `DISPLAY=:0`，之后桌面变 `:1`
+  仍用旧环境。新增 `_current_graphical_env()`（优先读同用户 gnome-shell 环境），tk 循环每 2s
+  检测 DISPLAY 变化自动 `quit` 重建连接，X 断开自动重连；`tk.Tk()` 失败重试静默处理，
+  不再每 2 秒向 journal 刷 `Invalid MIT-MAGIC-COOKIE-1 key`。
+- **降低对 Shell/X11 的搅动**：AT-SPI 全桌面树查询改为只在悬浮窗可见时进行；悬浮窗 geometry
+  只在位置/尺寸变化时写入（原来可见时每 60ms 写一次）；`xrandr` 缓存 5s → 30s；
+  `find_key_devices` 排除 `dotool` 虚拟键盘防自监听。
+
 ## 2026-12-03 · 终端注入乱码：PRIMARY 也要注册全套类型
 
 ### 修复：VTE 系终端（GNOME Terminal / Terminator）注入中文变 CP1252 乱码

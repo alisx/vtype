@@ -1,9 +1,9 @@
 [Unit]
-Description=vtype 流式语音输入（千问实时 ASR）
+Description=vtype 流式语音输入（默认本地 tinyASR，可用 --engine 切换）
 After=graphical-session.target
 
 [Service]
-# API Key 放在 %h/.config/vtype/env 里（格式：DASHSCOPE_API_KEY=sk-xxx）
+# 仅当使用 --engine qwen / auto 时需要 API Key；放在 %h/.config/vtype/env（格式：DASHSCOPE_API_KEY=sk-xxx）
 EnvironmentFile=-%h/.config/vtype/env
 ExecStart=%h/Project/interesting/vtype/.venv/bin/python %h/Project/interesting/vtype/vtype.py --key SCROLLLOCK --key PAUSE
 Restart=on-failure

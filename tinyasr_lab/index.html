@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tinyasr 本地实时语音识别测试（普通话 + 英文）</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --card: #ffffff; --line: #dfe3e8; --text: #1f2328;
+    --muted: #6b7280; --accent: #2563eb; --green: #16a34a; --red: #dc2626;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif; background: var(--bg); color: var(--text); }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+  h1 { font-size: 21px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; font-size: 14px; }
+  .bar label { display: inline-flex; align-items: center; gap: 5px; }
+  select, input[type="text"], input[type="number"] { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 14px; background: #fff; }
+  button { padding: 8px 14px; border: 1px solid var(--line); border-radius: 7px; background: #fff; font-size: 14px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #f0f4ff; border-color: #b6c7ff; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: #1d4ed8; }
+  button.recording { background: var(--red) !important; border-color: var(--red) !important; color: #fff !important; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #9ca3af; margin-right: 5px; }
+  .dot.ok { background: var(--green); }
+  .dot.err { background: var(--red); }
+  .statusline { font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; }
+  #out { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 18px; min-height: 170px; max-height: 45vh; overflow-y: auto; font-size: 22px; line-height: 1.75; white-space: pre-wrap; word-break: break-word; }
+  #out .empty { color: #9ca3af; font-size: 15px; }
+  #out .open { color: var(--accent); }
+  #out .tail { color: #8a94a6; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.6; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0 4px 0 8px; vertical-align: middle; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 800px) { .grid2 { grid-template-columns: 1fr; } #out { font-size: 19px; } }
+  #log { height: 240px; overflow-y: auto; background: #0f172a; color: #cbd5e1; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; padding: 10px 12px; border-radius: 8px; line-height: 1.6; white-space: pre-wrap; }
+  #log .c { color: #4ade80; }
+  #log .e { color: #fbbf24; }
+  #log .i { color: #93c5fd; }
+  #fileOut { min-height: 80px; font-size: 17px; line-height: 1.7; background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; white-space: pre-wrap; }
+  audio { width: 100%; height: 38px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>tinyasr 本地实时语音识别测试</h1>
+  <div class="sub">模型 zh.tzf（34 MiB INT4，语言代码 zh-Hans / zh-Hant，词表含英文 token） · 识别完全在本机 CPU 运行，不联网</div>
+
+  <div class="card statusline">
+    <span><span id="wsDot" class="dot"></span><span id="wsText">未连接</span></span>
+    <span id="modelInfo">模型信息加载中…</span>
+    <span id="netInfo"></span>
+  </div>
+
+  <div class="card">
+    <div class="bar" style="margin-bottom:10px">
+      <label>语言代码 <select id="lang"><option value="zh-Hans">zh-Hans（简体中文）</option><option value="zh-Hant">zh-Hant（繁体）</option></select></label>
+      <label>Beam <select id="beam"><option value="4">4（全上下文重解码）</option><option value="1">1（更快）</option></select></label>
+      <label><input type="checkbox" id="lowCpu" checked> 低 CPU 模式</label>
+      <label><input type="checkbox" id="browserDsp"> 浏览器降噪/增益（默认关，模型用原始音频训练）</label>
+    <div class="bar">
+      <label style="flex:1;min-width:320px">热词（换行或逗号分隔，<b>实时生效无需重开录音</b>） <input type="text" id="hotwords" placeholder="如：千问，通义千问，Qwen，Pull Request" style="width:100%"></label>
+      <label>强度 <input type="number" id="ctxScore" value="1.5" min="0.3" max="8" step="0.1" style="width:64px"></label>
+      <button id="applyHotBtn" title="把热词立即应用到当前正在进行的识别会话">应用热词</button>
+      <span id="hotState" style="font-size:12px;color:var(--muted)">未设置热词</span>
+    </div>
+    </div>
+    <div class="bar">
+      <button id="micBtn" class="primary">● 开始录音</button>
+      <button id="clearBtn">清空文本</button>
+      <button id="copyBtn">复制识别文本</button>
+      <span id="micState" style="color:var(--muted);font-size:13px"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="bar" style="margin-bottom:10px">
+      <strong style="font-size:14px">音频文件测试（可观察流式过程）：</strong>
+      <input type="file" id="fileInput" accept="audio/*">
+      <button id="builtinBtn">加载内置“中英混说”示例</button>
+    </div>
+    <div class="bar">
+      <button id="playStreamBtn" class="primary" disabled>▶ 流式模拟输入</button>
+      <button id="playFastBtn" disabled>⚡ 尽快推流（压测）</button>
+      <button id="fileApiBtn" title="用 tinyasr_file_* 全上下文接口转写当前加载的文件或刚录的音频，对比流式精度">对比：全上下文 file 转写</button>
+      <label><input type="checkbox" id="simRealtime" checked> 流式模拟按真实语速播放</label>
+    </div>
+    <div class="hint" id="fileHint">内置示例约 24 秒：中文一句 → 停顿 1.2s → 英文演讲一段 → 停顿 1.2s → 中文一句，全部在同一个 zh-Hans 会话里识别。点击按钮即自动解码加载并测试。</div>
+  </div>
+
+  <div class="card" style="padding:0;border:none;background:transparent">
+    <div id="out"></div>
+    <div class="bar" style="margin-top:8px;font-size:12px;color:var(--muted)">
+      <span><span class="swatch" style="background:#1f2328"></span>已定稿 commit（不再改动）</span>
+      <span><span class="swatch" style="background:#2563eb"></span>当前句 open（全上下文重解码）</span>
+      <span><span class="swatch" style="background:#8a94a6"></span>实时尾部 tail（流式直出）</span>
+    </div>
+    <div class="statusline" id="statsLine" style="margin-top:8px"></div>
+    <audio id="player" controls style="display:none"></audio>
+    <div class="bar" style="margin-top:8px">
+      <button id="dlWavBtn" style="display:none">下载本次模型听到的 WAV（16kHz）</button>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <div class="bar" style="justify-content:space-between;margin-bottom:8px">
+        <strong style="font-size:14px">全上下文 file 模式结果（对比用）</strong>
+        <span id="fileMs" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+      <div id="fileOut" style="color:#6b7280">点击上方“对比：全上下文 file 转写”后显示结果</div>
+    </div>
+    <div class="card">
+      <div class="bar" style="justify-content:space-between;margin-bottom:8px">
+        <strong style="font-size:14px">事件日志</strong>
+        <span style="font-size:12px">
+          <label><input type="checkbox" id="logEou" checked> eou</label>
+          <label><input type="checkbox" id="logPartial"> partial</label>
+          <button id="clearLogBtn" style="padding:2px 8px;font-size:12px">清空</button>
+        </span>
+      </div>
+      <div id="log"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+window.addEventListener("error", e => {
+  const el = document.getElementById("log");
+  if (el) {
+    el.insertAdjacentHTML("beforeend", `<span style="color:#f87171">[JS 错误] ${esc(String(e.message))} @ ${esc(String(e.filename))}:${e.lineno}</span>\n`);
+  }
+});
+window.addEventListener("unhandledrejection", e => {
+  const el = document.getElementById("log");
+  if (el) {
+    el.insertAdjacentHTML("beforeend", `<span style="color:#f87171">[Promise 异常] ${esc(String(e.reason))}</span>\n`);
+  }
+});
+const WS_PORT = 8766;
+let ws = null, wsReady = false, helloInfo = null;
+let frozen = [], openW = [], tail = [];
+let recChunks = [];           // 本次录音（或流式模拟文件）的 16kHz Float32 片段，供回放/下载/全上下文对比
+let recording = false;        // 麦克风正在采集并推送
+let fileStreaming = false;    // 文件流式模拟正在推送
+let micObjs = null;
+let filePcm = null, fileName = "";
+let startWaiter = null, stopWaiter = null;
+let nCommits = 0, nPartials = 0;
+
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// 严格按官方 index.html 的 spans() 空格规则渲染：w.join=true 表示接在前一个词后面不加空格（中文如此）
+function spansTextLocal(list) {
+  let s = "";
+  for (let i = 0; i < list.length; i++) {
+    const w = list[i];
+    s += (i && !w.join ? " " : "") + w.text;
+  }
+  return s;
+}
+function spansHtml(list) {
+  let s = "";
+  for (let i = 0; i < list.length; i++) {
+    const w = list[i];
+    if (w.text === "\n" || w.text === "\n\n") s += w.text;
+    else s += (i && !w.join ? " " : "") + esc(w.text);
+  }
+  return s;
+}
+function arrText(list) {
+  let s = "";
+  for (let i = 0; i < list.length; i++) {
+    const w = list[i];
+    if (w.text === "\n" || w.text === "\n\n") s += w.text;
+    else s += (i && !w.join ? " " : "") + w.text;
+  }
+  return s;
+}
+function fullText() {
+  const f = arrText(frozen);
+  let s = f;
+  if (openW.length) s += (frozen.length && !openW[0].join ? " " : "") + arrText(openW);
+  if (tail.length) s += ((frozen.length || openW.length) && !tail[0].join ? " " : "") + arrText(tail);
+  return s;
+}
+function show() {
+  const out = $("out");
+  if (!frozen.length && !openW.length && !tail.length) {
+    out.innerHTML = '<span class="empty">识别文字会显示在这里：点“开始录音”直接说话，或点下方“加载内置中英混说示例”一键测试。</span>';
+    return;
+  }
+  const fHtml = spansHtml(frozen);
+  const oHtml = (frozen.length && openW.length && !openW[0].join ? " " : "") + spansHtml(openW);
+  const tHtml = tail.length ? ((frozen.length || openW.length) && !tail[0].join ? " " : "") + spansHtml(tail) : "";
+  out.innerHTML = '<span>' + fHtml + '</span><span class="open">' + oHtml + '</span><span class="tail">' + tHtml + '</span>';
+  out.scrollTop = out.scrollHeight;
+}
+
+function logLine(cls, text) {
+  const el = $("log");
+  const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  el.insertAdjacentHTML("beforeend", `<span class="${cls}">[${time}] ${esc(text)}</span>\n`);
+  el.scrollTop = el.scrollHeight;
+}
+
+function updateStats(st, extra) {
+  if (!st) return;
+  const parts = [
+    `commit 次数 ${nCommits} / partial 次数 ${nPartials}`,
+    `已喂音频 ${st.audio_sec.toFixed(1)}s`,
+    `推理 push 平均 ${st.avg_ms}ms / 峰值 ${st.max_ms}ms（100ms 音频能实时跟上需远小于 100ms 均值）`,
+  ];
+  if (extra) parts.push(extra);
+  $("statsLine").textContent = parts.join("  |  ");
+}
+
+function applyEvents(ev) {
+  for (const e of ev) {
+    if (e.type === "commit") {
+      nCommits++;
+      const txt = spansTextLocal(e.words);
+      frozen.push(...e.words);
+      openW = []; tail = [];
+      const endT = e.words.length ? e.words[e.words.length - 1].end : 0;
+      logLine("c", `COMMIT #${nCommits} [到 ${endT.toFixed(2)}s] ${txt}`);
+    } else if (e.type === "replace") {
+      frozen = e.words.slice(); openW = []; tail = [];
+      logLine("c", "REPLACE " + spansTextLocal(e.words));
+    } else if (e.type === "partial") {
+      nPartials++;
+      openW = e.open; tail = e.tail;
+      if ($("logPartial").checked) {
+        logLine("i", "partial: " + spansTextLocal(openW) + " | tail: " + spansTextLocal(tail));
+      }
+    }
+  }
+  show();
+}
+
+function connectWs() {
+  return new Promise((resolve, reject) => {
+    if (ws && ws.readyState === WebSocket.OPEN && wsReady) { resolve(); return; }
+    const proto = location.protocol === "https:" ? "wss://" : "ws://";
+    // 与页面同源主机名；默认本机 127.0.0.1 / localhost 均可
+    const host = location.hostname || "127.0.0.1";
+    ws = new WebSocket(proto + host + ":" + WS_PORT);
+    ws.binaryType = "arraybuffer";
+    const timer = setTimeout(() => reject(new Error("连接本地识别后端超时")), 6000);
+
+    ws.onopen = () => { $("wsDot").className = "dot ok"; $("wsText").textContent = "WebSocket 已连接"; };
+    ws.onerror = () => { clearTimeout(timer); $("wsDot").className = "dot err"; $("wsText").textContent = "连接失败"; reject(new Error("无法连接 ws 后端，请确认 server.py 正在运行")); };
+    ws.onclose = () => {
+      wsReady = false;
+      $("wsDot").className = "dot err"; $("wsText").textContent = "WebSocket 已断开";
+      recording = false; fileStreaming = false;
+      updateButtons();
+      if (stopWaiter) { stopWaiter(); stopWaiter = null; }
+      if (startWaiter) { startWaiter.reject(new Error("连接断开")); startWaiter = null; }
+    };
+    ws.onmessage = ev => {
+      const m = JSON.parse(ev.data);
+      if (m.type === "hello") {
+        wsReady = true; helloInfo = m;
+        clearTimeout(timer);
+        $("modelInfo").textContent = `API v${m.version} · 内部块 ${m.chunk_ms}ms · 线程 ${m.threads} · 模型语言: ${m.langs.join(", ")}`;
+        $("lang").innerHTML = m.langs.map(l => `<option value="${l}">${l}</option>`).join("");
+        logLine("i", `hello: version=${m.version}, chunk=${m.chunk_ms}ms, langs=${m.langs}`);
+        resolve();
+      } else if (m.type === "started") {
+        logLine("i", "会话已就绪 lang=" + m.lang);
+        if (startWaiter) { startWaiter.resolve(m); startWaiter = null; }
+      } else if (m.type === "events") {
+        try {
+          applyEvents(m.ev);
+        } catch (err) {
+          logLine("c", "applyEvents 异常: " + err.message + " 原始事件: " + JSON.stringify(m.ev).slice(0, 300));
+        }
+        if (m.stats) updateStats(m.stats, m.finish_ms !== undefined ? `finish 耗时 ${m.finish_ms}ms` : "");
+      } else if (m.type === "stats") {
+        updateStats(m.stats);
+      } else if (m.type === "hotwords_applied") {
+        if (m.phrases && m.phrases.length) {
+          $("hotState").textContent = `已实时生效 ${m.phrases.length} 个热词`;
+          logLine("i", "热词已实时应用到当前会话: " + m.phrases.join(", "));
+        } else {
+          $("hotState").textContent = $("hotwords").value.trim() ? "热词已保存（下次会话生效）" : "未设置热词";
+        }
+      } else if (m.type === "stopped") {
+        if (stopWaiter) { stopWaiter(); stopWaiter = null; }
+      } else if (m.type === "file_result") {
+        $("fileOut").style.color = "#1f2328";
+        $("fileOut").textContent = m.text || "(空)";
+        $("fileMs").textContent = `耗时 ${m.ms}ms · 音频 ${m.audio_sec}s · 速度 ${(m.audio_sec * 1000 / Math.max(1, m.ms)).toFixed(1)}x 实时`;
+        logLine("c", `FILE 全上下文 (${m.ms}ms): ${m.text}`);
+        $("fileApiBtn").disabled = false;
+      }
+    };
+  });
+}
+
+function updateButtons() {
+  $("micBtn").textContent = recording ? "■ 停止录音" : "● 开始录音";
+  $("micBtn").classList.toggle("recording", recording);
+  $("micBtn").disabled = false;
+  const hasFile = !!filePcm && !recording && !fileStreaming;
+  $("playStreamBtn").disabled = !hasFile;
+  $("playFastBtn").disabled = !hasFile;
+  $("fileApiBtn").disabled = (fileStreaming || recording) ? true : !(filePcm || recChunks.length);
+}
+
+async function startSession() {
+  await connectWs();
+  const p = new Promise((resolve, reject) => { startWaiter = { resolve, reject }; });
+  ws.send(JSON.stringify({
+    type: "start",
+    lang: $("lang").value,
+    beam: parseInt($("beam").value, 10),
+    low_cpu: $("lowCpu").checked,
+    context: "",
+    hotwords: $("hotwords").value,
+    ctx_score: parseFloat($("ctxScore").value) || 0,
+  }));
+  await p;
+}
+
+async function stopSession() {
+  if (ws && ws.readyState === WebSocket.OPEN && (recording || fileStreaming || true)) {
+    const p = new Promise(resolve => { stopWaiter = resolve; });
+    ws.send(JSON.stringify({ type: "stop" }));
+    await Promise.race([p, new Promise(r => setTimeout(r, 15000))]);
+  }
+}
+
+function encodeWav(chunks) {
+  const total = chunks.reduce((s, c) => s + c.length, 0);
+  const pcm = new Int16Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    for (let i = 0; i < c.length; i++) {
+      const v = Math.max(-1, Math.min(1, c[i]));
+      pcm[off++] = v < 0 ? v * 32768 : v * 32767;
+    }
+  }
+  const bytes = pcm.buffer;
+  const buf = new ArrayBuffer(44 + bytes.byteLength);
+  const dv = new DataView(buf);
+  const wstr = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+  wstr(0, "RIFF");
+  dv.setUint32(4, 36 + bytes.byteLength, true);
+  wstr(8, "WAVE");
+  wstr(12, "fmt ");
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true);
+  dv.setUint16(22, 1, true);
+  dv.setUint32(24, 16000, true);
+  dv.setUint32(28, 32000, true);
+  dv.setUint16(32, 2, true);
+  dv.setUint16(34, 16, true);
+  wstr(36, "data");
+  dv.setUint32(40, bytes.byteLength, true);
+  new Uint8Array(buf, 44).set(new Uint8Array(bytes));
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+function refreshRecordingArtifacts() {
+  if (!recChunks.length) return;
+  const blob = encodeWav(recChunks);
+  const url = URL.createObjectURL(blob);
+  $("player").src = url;
+  $("player").style.display = "block";
+  $("dlWavBtn").style.display = "inline-block";
+  $("dlWavBtn").onclick = () => {
+    const a = document.createElement("a");
+    a.href = url; a.download = `tinyasr_${Date.now()}.wav`; a.click();
+  };
+}
+
+$("micBtn").onclick = async () => {
+  if (recording) { await stopMic(); return; }
+  if (fileStreaming) return;
+  nCommits = 0; nPartials = 0;
+  $("micBtn").disabled = true;
+  try {
+    await startSession();
+    frozen = []; openW = []; tail = []; recChunks = []; show();
+    const dsp = $("browserDsp").checked;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: dsp ? true : { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+    const ctx = new AudioContext();
+    const proc = `class P extends AudioWorkletProcessor{constructor(){super();this.r=sampleRate/16000;this.t=0;this.p=0;this.q=0;this.o=[]}
+process(i){const c=i[0][0];if(!c)return true;const r=this.r,n=c.length,x=new Float32Array(n);
+for(let j=0;j<n;j++){const a=j>0?c[j-1]:this.p,b=c[j],d=j+1<n?c[j+1]:c[j];x[j]=r>=2?(a+b+d)/3:b}
+let t=this.t;while(t<n-1){const k=Math.floor(t),f=t-k,a=k<0?this.q:x[k];this.o.push(a+(x[k+1]-a)*f);t+=r}
+this.t=t-n;this.p=c[n-1];this.q=x[n-1];
+if(this.o.length>=640){const o=Float32Array.from(this.o);this.o=[];this.port.postMessage(o,[o.buffer])}return true}}
+registerProcessor("p",P)`;
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([proc], { type: "text/javascript" })));
+    const src = ctx.createMediaStreamSource(stream);
+    const node = new AudioWorkletNode(ctx, "p");
+    const silent = ctx.createGain(); silent.gain.value = 0;
+    node.port.onmessage = e => {
+      const x = e.data;
+      recChunks.push(x.slice());
+      if (recording && ws && ws.readyState === WebSocket.OPEN) ws.send(x.buffer);
+    };
+    src.connect(node); node.connect(silent); silent.connect(ctx.destination);
+    if (ctx.state === "suspended") await ctx.resume();
+    micObjs = { stream, ctx, node, src, silent };
+    recording = true;
+    $("micState").textContent = `录音中 · 麦克风 ${ctx.sampleRate}Hz → 16kHz · 对着电脑说话即可`;
+    logLine("i", "开始麦克风录音");
+  } catch (err) {
+    $("micState").textContent = "出错: " + err.message;
+    logLine("c", "错误: " + err.message);
+  }
+  updateButtons();
+};
+
+async function stopMic() {
+  if (!recording) return;
+  recording = false;  // 先停推送，再收尾 session（队列里未发完的尾音不再发；最后 40ms 影响可忽略）
+  if (micObjs) {
+    micObjs.stream.getTracks().forEach(t => t.stop());
+    micObjs.node.disconnect(); micObjs.silent.disconnect(); micObjs.src.disconnect();
+    await micObjs.ctx.close().catch(() => {});
+    micObjs = null;
+  }
+  $("micState").textContent = "收尾中（等待模型 finish）…";
+  updateButtons();
+  await stopSession();
+  refreshRecordingArtifacts();
+  $("micState").textContent = "本次录音结束。可回放 WAV 核对识别，或点“全上下文 file 转写”对比精度。";
+  logLine("i", "麦克风录音结束");
+  updateButtons();
+}
+
+$("clearBtn").onclick = () => { frozen = []; openW = []; tail = []; recChunks = []; show(); };
+$("copyBtn").onclick = async () => {
+  try { await navigator.clipboard.writeText(fullText()); $("copyBtn").textContent = "已复制 ✓"; setTimeout(() => $("copyBtn").textContent = "复制识别文本", 1200); }
+  catch (e) { alert("复制失败: " + e.message); }
+};
+$("clearLogBtn").onclick = () => { $("log").innerHTML = ""; };
+
+// ---------------- 文件测试 ----------------
+async function decodeTo16k(arrayBuffer) {
+  const tmpCtx = new AudioContext();
+  const buf = await tmpCtx.decodeAudioData(arrayBuffer.slice(0));
+  const nCh = buf.numberOfChannels, sr = buf.sampleRate, len = buf.length;
+  const chans = [];
+  for (let c = 0; c < nCh; c++) chans.push(buf.getChannelData(c));
+  const mono = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    let s = 0; for (let c = 0; c < nCh; c++) s += chans[c][i];
+    mono[i] = s / nCh;
+  }
+  await tmpCtx.close();
+  if (Math.abs(sr - 16000) < 1) return mono;
+  const ratio = sr / 16000, outLen = Math.floor(len / ratio);
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio, k = Math.floor(pos), f = pos - k;
+    out[i] = mono[k] * (1 - f) + mono[Math.min(k + 1, len - 1)] * f;
+  }
+  return out;
+}
+
+async function setFileData(pcm, name) {
+  filePcm = pcm; fileName = name;
+  $("fileHint").textContent = `已加载：${name}（${(pcm.length / 16000).toFixed(2)} 秒，16kHz 单声道）`;
+  // 同步填充回放和全上下文对比的默认音频
+  recChunks = [pcm.slice()];
+  refreshRecordingArtifacts();
+  updateButtons();
+}
+
+$("fileInput").onchange = async e => {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  try {
+    const pcm = await decodeTo16k(await f.arrayBuffer());
+    await setFileData(pcm, f.name);
+  } catch (err) { alert("音频解码失败: " + err.message); }
+};
+
+async function ensureBuiltinLoaded() {
+  if (filePcm && fileName === "mix_zh_en.wav") return;
+  const r = await fetch("/samples/mix_zh_en.wav");
+  if (!r.ok) throw new Error("内置示例音频加载失败 HTTP " + r.status);
+  const pcm = await decodeTo16k(await r.arrayBuffer());
+  await setFileData(pcm, "mix_zh_en.wav");
+}
+
+$("builtinBtn").onclick = async () => {
+  try { await ensureBuiltinLoaded(); $("fileHint").textContent += " —— 已就绪，可直接点流式或全上下文测试（也可直接点开始录音说话对比）。"; }
+  catch (e) { alert(e.message); }
+};
+
+$("playStreamBtn").onclick = async () => {
+  if (filePcm) await runFileStream(filePcm, false);
+};
+$("playFastBtn").onclick = async () => {
+  if (filePcm) await runFileStream(filePcm, true);
+};
+
+async function runFileStream(pcm, fast) {
+  if (fileStreaming || recording) return;
+  fileStreaming = true;
+  nCommits = 0; nPartials = 0;
+  $("micBtn").disabled = true;
+  updateButtons();
+  try {
+    await startSession();
+    frozen = []; openW = []; tail = []; recChunks = []; show();
+    const step = 640; // 40ms
+    const t0 = performance.now();
+    for (let off = 0; off < pcm.length; off += step) {
+      if (!fileStreaming) break;
+      if (!fast) {
+        const target = (off / 16000) * 1000;
+        const now = performance.now() - t0;
+        if (target > now) await new Promise(r => setTimeout(r, Math.min(target - now, 50)));
+        // 若推理慢导致落后真实时间太多（>1.5s），不睡等待让模型追上，但音频照常全部发送
+      } else {
+        // 压测模式：控制发送节奏，避免瞬间塞满 socket 失去观察意义（每 10ms 发 40ms 音频 = 4 倍速）
+        if ((off / step) % 1 === 0) await new Promise(r => setTimeout(r, 10));
+      }
+      const chunk = pcm.subarray(off, Math.min(off + step, pcm.length)).slice();
+      recChunks.push(chunk);
+      if (ws.readyState === WebSocket.OPEN) ws.send(chunk.buffer);
+    }
+  } finally {
+    if (fileStreaming) {
+      await stopSession();
+      refreshRecordingArtifacts();
+    }
+    fileStreaming = false;
+    $("micBtn").disabled = false;
+    updateButtons();
+    logLine("i", "文件流式模拟结束");
+  }
+}
+
+$("fileApiBtn").onclick = async () => {
+  try {
+    $("fileApiBtn").disabled = true;
+    let pcm = filePcm;
+    if (!pcm && recChunks.length) {
+      const total = recChunks.reduce((s, c) => s + c.length, 0);
+      pcm = new Float32Array(total);
+      let o = 0; for (const c of recChunks) { pcm.set(c, o); o += c.length; }
+    }
+    if (!pcm || !pcm.length) { $("fileApiBtn").disabled = false; return; }
+    await connectWs();
+    ws.send(JSON.stringify({
+      type: "file_begin", lang: $("lang").value,
+      beam: parseInt($("beam").value, 10), context: "",
+      hotwords: $("hotwords").value,
+      ctx_score: parseFloat($("ctxScore").value) || 0,
+    }));
+    ws.send(pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength));
+    $("fileMs").textContent = "识别中…";
+  } catch (e) {
+    alert(e.message); $("fileApiBtn").disabled = false;
+  }
+};
+
+// 支持直接拖放音频文件到页面加载
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("drop", async e => {
+  e.preventDefault();
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) {
+    try { await setFileData(await decodeTo16k(await f.arrayBuffer()), f.name); }
+    catch (err) { alert("音频解码失败: " + err.message); }
+  }
+});
+
+let hotDebounce = null;
+async function pushHotwordsNow() {
+  try {
+    await connectWs();
+    ws.send(JSON.stringify({
+      type: "hotwords",
+      text: $("hotwords").value,
+      score: parseFloat($("ctxScore").value) || 0,
+    }));
+    try {
+      localStorage.setItem("tinyasr.hotwords", $("hotwords").value);
+      localStorage.setItem("tinyasr.ctxScore", $("ctxScore").value);
+    } catch (_) {}
+  } catch (e) {
+    $("hotState").textContent = "热词发送失败: " + e.message;
+  }
+}
+try {
+  $("hotwords").value = localStorage.getItem("tinyasr.hotwords") || "";
+  if (localStorage.getItem("tinyasr.ctxScore")) $("ctxScore").value = localStorage.getItem("tinyasr.ctxScore");
+  if ($("hotwords").value.trim()) $("hotState").textContent = "已加载上次热词（开始录音或说话时自动生效）";
+} catch (_) {}
+$("hotwords").addEventListener("input", () => {
+  $("hotState").textContent = "热词修改中，稍候自动应用…";
+  clearTimeout(hotDebounce);
+  hotDebounce = setTimeout(pushHotwordsNow, 500);
+});
+$("hotwords").addEventListener("keydown", e => {
+  if (e.key === "Enter") { clearTimeout(hotDebounce); pushHotwordsNow(); }
+});
+$("ctxScore").addEventListener("change", pushHotwordsNow);
+$("applyHotBtn").onclick = () => { clearTimeout(hotDebounce); pushHotwordsNow(); };
+
+show();
+connectWs().then(() => {
+  if ($("hotwords").value.trim()) pushHotwordsNow();
+}).catch(e => { $("wsText").textContent = e.message; logLine("c", e.message); });
+</script>
+</body>
+</html>
