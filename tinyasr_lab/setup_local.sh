@@ -16,9 +16,18 @@ MIRROR_BASE="https://hf-mirror.com/TelegramMessenger/TinyASR/resolve/main"
 fetch() {
   local out="$1"
   shift
-  for url in "$@"; do
+  local urls=("$@")
+  local last=$(( ${#urls[@]} - 1 ))
+  local i url retry
+  for i in "${!urls[@]}"; do
+    url="${urls[$i]}"
     echo "  下载 $url"
-    if curl -fL --retry 2 --connect-timeout 8 --max-time 300 -o "$out" "$url"; then
+    if [ "$i" -eq "$last" ]; then
+      retry=2
+    else
+      retry=0  # 首选源连不上尽快换镜像，不原地多次等待
+    fi
+    if curl -fL --retry "$retry" --connect-timeout 5 --max-time 300 -o "$out" "$url"; then
       return 0
     fi
     echo "  该源失败，换下一个源..."
@@ -28,11 +37,7 @@ fetch() {
 
 echo "==> 准备模型文件"
 if [ ! -f models/zh.tzf ]; then
-  if [ "${HF_ENDPOINT:-}" != "" ]; then
-    fetch models/zh.tzf.gz "$HF_BASE/models/zh.tzf.gz" "$MIRROR_BASE/models/zh.tzf.gz"
-  else
-    fetch models/zh.tzf.gz "$HF_BASE/models/zh.tzf.gz" "$MIRROR_BASE/models/zh.tzf.gz"
-  fi
+  fetch models/zh.tzf.gz "$HF_BASE/models/zh.tzf.gz" "$MIRROR_BASE/models/zh.tzf.gz"
   gunzip -f models/zh.tzf.gz
 fi
 if [ ! -f models/silero_vad.onnx ]; then
@@ -41,14 +46,16 @@ if [ ! -f models/silero_vad.onnx ]; then
 fi
 
 check_lib() {
+  # 传绝对路径：无斜杠的相对名会被 dlopen 当作系统库名搜索而找不到当前目录文件
   python3 - "$1" <<'PY'
-import ctypes, sys
+import ctypes, os, sys
+p = os.path.abspath(sys.argv[1])
 try:
-    lib = ctypes.CDLL(sys.argv[1])
+    lib = ctypes.CDLL(p)
     getattr(lib, "tinyasr_session_set_context_phrases")
     getattr(lib, "tinyasr_file_set_context_phrases")
 except Exception as e:
-    print(f"共享库校验未通过: {e}", file=sys.stderr)
+    print(f"共享库校验未通过({p}): {e}", file=sys.stderr)
     sys.exit(1)
 PY
 }
